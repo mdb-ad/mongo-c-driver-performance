@@ -363,6 +363,58 @@ single_doc_init (single_doc_test_t *single_doc_test,
    single_doc_test->base.base.teardown = single_doc_teardown;
 }
 
+static void
+bulk_mixed_before (perf_test_t *test)
+{
+   bson_error_t error;
+   single_doc_test_t *driver_test = (single_doc_test_t *) test;
+   mongoc_database_t *db =
+      mongoc_client_get_database (driver_test->base.client, "perftest");
+   if (!mongoc_database_drop (db, &error)) {
+      MONGOC_ERROR ("drop database: %s\n", error.message);
+      abort ();
+   }
+
+   for (int i = 0; i < 10; i++) {
+      char *coll_name = bson_strdup_printf ("corpus_%d", i);
+      mongoc_collection_t *coll =
+         mongoc_database_create_collection (db, coll_name, NULL, &error);
+      if (!coll) {
+         MONGOC_ERROR ("create collection: %s\n", error.message);
+         abort ();
+      }
+      mongoc_collection_destroy (coll);
+      bson_free (coll_name);
+   }
+   mongoc_database_destroy (db);
+}
+
+static void
+bulk_mixed_teardown (perf_test_t *test)
+{
+   bson_error_t error;
+   single_doc_test_t *driver_test = (single_doc_test_t *) test;
+   mongoc_database_t *db =
+      mongoc_client_get_database (driver_test->base.client, "perftest");
+   if (!mongoc_database_drop (db, &error)) {
+      MONGOC_ERROR ("drop database: %s\n", error.message);
+      abort ();
+   }
+   mongoc_database_destroy (db);
+}
+
+static void
+bulk_mixed_init (single_doc_test_t *single_doc_test,
+                 const char *name,
+                 const char *data_path,
+                 int64_t data_sz)
+{
+   driver_test_init (&single_doc_test->base, name, data_path, data_sz);
+   single_doc_test->base.base.setup = single_doc_setup;
+   single_doc_test->base.base.before = bulk_mixed_before;
+   single_doc_test->base.base.teardown = bulk_mixed_teardown;
+}
+
 
 /*
  *  -------- SMALL-DOC BENCHMARK ---------------------------------------------
@@ -582,6 +634,98 @@ bulk_insert_task (perf_test_t *test)
 }
 
 static void
+client_bulk_insert_task (perf_test_t *test)
+{
+   bulk_insert_test_t *driver_test;
+   bson_error_t error;
+   uint32_t num_docs;
+   int i;
+
+   driver_test = (bulk_insert_test_t *) test;
+   num_docs = (uint32_t) driver_test->num_docs;
+
+   mongoc_bulkwrite_t *bulk =
+      mongoc_client_bulkwrite_new (driver_test->base.base.client);
+   mongoc_bulkwriteopts_t *opts = mongoc_bulkwriteopts_new ();
+   mongoc_bulkwriteopts_set_bypassdocumentvalidation (opts, true);
+
+   for (i = 0; i < num_docs; i++) {
+      if (!mongoc_bulkwrite_append_insertone (
+             bulk, "perftest.corpus", &driver_test->base.doc, NULL, &error)) {
+         MONGOC_ERROR ("Error appending insert to bulk: %s\n", error.message);
+         abort ();
+      }
+   }
+
+   mongoc_bulkwritereturn_t ret = mongoc_bulkwrite_execute (bulk, opts);
+   if (ret.exc) {
+      char *err = bson_as_canonical_extended_json (
+         mongoc_bulkwriteexception_errorreply (ret.exc), NULL);
+      MONGOC_ERROR ("bulk insert error: %s\n", err);
+      bson_free (err);
+      abort ();
+   }
+}
+
+static void
+client_bulk_mixed_task (perf_test_t *test)
+{
+   bulk_insert_test_t *driver_test;
+   bson_error_t error;
+   uint32_t num_docs;
+   int i;
+
+   driver_test = (bulk_insert_test_t *) test;
+   num_docs = (uint32_t) driver_test->num_docs;
+
+   mongoc_bulkwrite_t *bulk =
+      mongoc_client_bulkwrite_new (driver_test->base.base.client);
+   mongoc_bulkwriteopts_t *opts = mongoc_bulkwriteopts_new ();
+   mongoc_bulkwriteopts_set_bypassdocumentvalidation (opts, true);
+
+   bson_t *empty = bson_new_from_json ((const uint8_t *) "{}", -1, &error);
+
+   for (i = 0; i < num_docs; i++) {
+      char *ns = bson_strdup_printf ("perftest.corpus_%d", i % 10);
+      if (!mongoc_bulkwrite_append_insertone (
+             bulk, ns, &driver_test->base.doc, NULL, &error)) {
+         MONGOC_ERROR ("Error appending insert to bulk: %s\n", error.message);
+         abort ();
+      }
+
+      if (!mongoc_bulkwrite_append_replaceone (
+             bulk, ns, empty, &driver_test->base.doc, NULL, &error)) {
+         MONGOC_ERROR ("Error appending replace to bulk: %s\n", error.message);
+         abort ();
+      }
+
+      if (!mongoc_bulkwrite_append_replaceone (
+             bulk, ns, empty, &driver_test->base.doc, NULL, &error)) {
+         MONGOC_ERROR ("Error appending replace to bulk: %s\n", error.message);
+         abort ();
+      }
+
+      if (!mongoc_bulkwrite_append_deleteone (bulk, ns, empty, NULL, &error)) {
+         MONGOC_ERROR ("Error appending delete to bulk: %s\n", error.message);
+         abort ();
+      }
+
+      bson_free (ns);
+   }
+
+   mongoc_bulkwritereturn_t ret = mongoc_bulkwrite_execute (bulk, opts);
+   if (ret.exc) {
+      char *err = bson_as_canonical_extended_json (
+         mongoc_bulkwriteexception_errorreply (ret.exc), NULL);
+      MONGOC_ERROR ("bulk insert error: %s\n", err);
+      bson_free (err);
+      abort ();
+   }
+
+   bson_destroy (empty);
+}
+
+static void
 bulk_insert_init (bulk_insert_test_t *bulk_insert_test,
                   const char *name,
                   const char *data_path,
@@ -589,6 +733,26 @@ bulk_insert_init (bulk_insert_test_t *bulk_insert_test,
 {
    single_doc_init (&bulk_insert_test->base, name, data_path, data_sz);
    bulk_insert_test->base.base.base.task = bulk_insert_task;
+}
+
+static void
+client_bulk_insert_init (bulk_insert_test_t *bulk_insert_test,
+                         const char *name,
+                         const char *data_path,
+                         int64_t data_sz)
+{
+   single_doc_init (&bulk_insert_test->base, name, data_path, data_sz);
+   bulk_insert_test->base.base.base.task = client_bulk_insert_task;
+}
+
+static void
+client_bulk_mixed_init (bulk_insert_test_t *bulk_insert_test,
+                        const char *name,
+                        const char *data_path,
+                        int64_t data_sz)
+{
+   bulk_mixed_init (&bulk_insert_test->base, name, data_path, data_sz);
+   bulk_insert_test->base.base.base.task = client_bulk_mixed_task;
 }
 
 static void
@@ -647,6 +811,66 @@ bulk_insert_large_new (void)
    return (perf_test_t *) bulk_insert_test;
 }
 
+static void
+client_bulk_insert_small_init (bulk_insert_test_t *bulk_insert_test)
+{
+   client_bulk_insert_init (bulk_insert_test,
+                            "TestSmallDocClientBulkInsert",
+                            "single_and_multi_document/small_doc.json",
+                            2750000);
+   bulk_insert_test->base.base.base.setup = bulk_insert_large_doc_setup;
+}
+
+static perf_test_t *
+client_bulk_insert_small_new (void)
+{
+   bulk_insert_test_t *bulk_insert_test =
+      (bulk_insert_test_t *) bson_malloc0 (sizeof (bulk_insert_test_t));
+   client_bulk_insert_small_init (bulk_insert_test);
+
+   return (perf_test_t *) bulk_insert_test;
+}
+
+static void
+client_bulk_insert_large_init (bulk_insert_test_t *bulk_insert_test)
+{
+   client_bulk_insert_init (bulk_insert_test,
+                            "TestLargeDocClientBulkInsert",
+                            "single_and_multi_document/large_doc.json",
+                            27310890);
+   bulk_insert_test->base.base.base.setup = bulk_insert_large_doc_setup;
+}
+
+static perf_test_t *
+client_bulk_insert_large_new (void)
+{
+   bulk_insert_test_t *bulk_insert_test =
+      (bulk_insert_test_t *) bson_malloc0 (sizeof (bulk_insert_test_t));
+   client_bulk_insert_large_init (bulk_insert_test);
+
+   return (perf_test_t *) bulk_insert_test;
+}
+
+static void
+client_bulk_mixed_small_init (bulk_insert_test_t *bulk_insert_test)
+{
+   client_bulk_mixed_init (bulk_insert_test,
+                           "TestSmallDocClientBulkMixed",
+                           "single_and_multi_document/small_doc.json",
+                           2750000);
+   bulk_insert_test->base.base.base.setup = bulk_insert_small_doc_setup;
+}
+
+static perf_test_t *
+client_bulk_mixed_small_new (void)
+{
+   bulk_insert_test_t *bulk_insert_test =
+      (bulk_insert_test_t *) bson_malloc0 (sizeof (bulk_insert_test_t));
+   client_bulk_mixed_small_init (bulk_insert_test);
+
+   return (perf_test_t *) bulk_insert_test;
+}
+
 void
 driver_perf (void)
 {
@@ -658,6 +882,9 @@ driver_perf (void)
       find_many_new (),
       bulk_insert_small_new (),
       bulk_insert_large_new (),
+      client_bulk_insert_small_new (),
+      client_bulk_insert_large_new (),
+      client_bulk_mixed_small_new (),
       NULL,
    };
 
