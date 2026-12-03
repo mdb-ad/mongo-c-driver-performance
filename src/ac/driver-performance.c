@@ -23,11 +23,24 @@
 typedef struct {
    perf_test_t base;
    mongoac_client_t *client;
+   ac_runtime_driver_t driver;
    mongoac_database_t *db;
    mongoac_collection_t *collection;
    mongoac_error_t *error;
    bool drop_on_teardown;
 } driver_test_t;
+
+static void
+_drop_database_async (const mongoac_database_t *db,
+                      mongoac_error_t *error,
+                      const char *context)
+{
+   mongoac_future_t *fut = mongoac_database_drop_async (db, NULL, NULL);
+   ac_await_future (fut);
+   mongoac_future_get_void (fut, error);
+   ac_check_error (context, error);
+   mongoac_future_destroy (fut);
+}
 
 static void
 driver_test_setup (perf_test_t *test)
@@ -40,14 +53,15 @@ driver_test_setup (perf_test_t *test)
    driver_test->client = mongoac_client_new_with_uri_str (
       ac_sv (MONGOAC_PERF_URI), driver_test->error);
    ac_check_error ("client_new_with_uri_str", driver_test->error);
+   ac_runtime_driver_start (&driver_test->driver, driver_test->client);
 
    driver_test->db = mongoac_client_get_database (
       driver_test->client, ac_sv ("perftest"), NULL);
    driver_test->collection = mongoac_database_get_collection (
       driver_test->db, ac_sv ("corpus"), NULL);
 
-   mongoac_database_drop (driver_test->db, NULL, NULL, driver_test->error);
-   ac_check_error ("database_drop", driver_test->error);
+   _drop_database_async (
+      driver_test->db, driver_test->error, "database_drop");
 }
 
 static void
@@ -56,8 +70,8 @@ driver_test_teardown (perf_test_t *test)
    driver_test_t *driver_test = (driver_test_t *) test;
 
    if (driver_test->drop_on_teardown && driver_test->db) {
-      mongoac_database_drop (driver_test->db, NULL, NULL, driver_test->error);
-      ac_check_error ("database_drop (teardown)", driver_test->error);
+      _drop_database_async (
+         driver_test->db, driver_test->error, "database_drop (teardown)");
    }
 
    if (driver_test->collection) {
@@ -68,6 +82,11 @@ driver_test_teardown (perf_test_t *test)
       mongoac_database_destroy (driver_test->db);
       driver_test->db = NULL;
    }
+
+   /* Stop the progress thread before mongoac_client_shutdown() drives the
+    * runtime during shutdown. */
+   ac_runtime_driver_stop (&driver_test->driver);
+
    if (driver_test->client) {
       mongoac_client_shutdown (driver_test->client);
       mongoac_client_destroy (driver_test->client);
@@ -115,6 +134,8 @@ run_cmd_setup (perf_test_t *test)
    run_cmd_test->base.client = mongoac_client_new_with_uri_str (
       ac_sv (MONGOAC_PERF_URI), run_cmd_test->base.error);
    ac_check_error ("client_new_with_uri_str", run_cmd_test->base.error);
+   ac_runtime_driver_start (&run_cmd_test->base.driver,
+                            run_cmd_test->base.client);
 
    run_cmd_test->admin_db = mongoac_client_get_database (
       run_cmd_test->base.client, ac_sv ("admin"), NULL);
@@ -131,10 +152,12 @@ run_cmd_task (perf_test_t *test)
    int i;
 
    for (i = 0; i < NUM_DOCS; i++) {
-      mongoac_bson_t reply = mongoac_database_run_command (
-         run_cmd_test->admin_db, NULL, cmd_view, NULL, run_cmd_test->base.error);
-      ac_check_error ("run_command hello", run_cmd_test->base.error);
-      mongoac_bson_destroy (reply);
+      mongoac_future_t *fut = mongoac_database_run_command_async (
+         run_cmd_test->admin_db, NULL, cmd_view, NULL);
+      ac_await_future (fut);
+      (void) mongoac_future_get_bson (fut, run_cmd_test->base.error);
+      ac_check_error ("run_command_async hello", run_cmd_test->base.error);
+      mongoac_future_destroy (fut);
    }
 }
 
@@ -179,7 +202,7 @@ find_one_setup (perf_test_t *test)
    bson_t *docs;
    mongoac_bson_view_t *views;
    mongoac_bson_view_array_t arr;
-   mongoac_insert_many_result_t *res;
+   mongoac_future_t *fut;
    int32_t i;
 
    driver_test_setup (test);
@@ -199,10 +222,12 @@ find_one_setup (perf_test_t *test)
 
    arr.ptr = views;
    arr.len = (uintptr_t) NUM_DOCS;
-   res = mongoac_collection_insert_many (
-      find_one_test->collection, NULL, arr, NULL, find_one_test->error);
-   ac_check_error ("find_one_setup insert_many", find_one_test->error);
-   mongoac_insert_many_result_destroy (res);
+   fut = mongoac_collection_insert_many_async (
+      find_one_test->collection, NULL, arr, NULL);
+   ac_await_future (fut);
+   (void) mongoac_future_get_insert_many_result (fut, find_one_test->error);
+   ac_check_error ("find_one_setup insert_many_async", find_one_test->error);
+   mongoac_future_destroy (fut);
 
    for (i = 0; i < NUM_DOCS; i++) {
       bson_destroy (&docs[i]);
@@ -225,20 +250,21 @@ find_one_task (perf_test_t *test)
    BSON_ASSERT (bson_iter_init_find (&iter, &query, "_id"));
 
    for (i = 1; i <= NUM_DOCS; i++) {
-      mongoac_bson_t doc;
+      mongoac_future_t *fut;
+      mongoac_bson_view_t doc;
 
       bson_iter_overwrite_int32 (&iter, i);
-      doc = mongoac_collection_find_one (driver_test->collection,
-                                         NULL,
-                                         ac_bv (&query),
-                                         NULL,
-                                         driver_test->error);
-      ac_check_error ("find_one", driver_test->error);
+      fut = mongoac_collection_find_one_async (
+         driver_test->collection, NULL, ac_bv (&query), NULL);
+      ac_await_future (fut);
+      doc = mongoac_future_get_optional_bson (fut, driver_test->error);
+      ac_check_error ("find_one_async", driver_test->error);
       if (!doc.ptr) {
-         fprintf (stderr, "ERROR: find_one returned empty result for _id=%d\n", i);
+         fprintf (
+            stderr, "ERROR: find_one returned empty result for _id=%d\n", i);
          abort ();
       }
-      mongoac_bson_destroy (doc);
+      mongoac_future_destroy (fut);
    }
 
    bson_destroy (&query);
@@ -282,21 +308,26 @@ static void
 single_doc_before (perf_test_t *test)
 {
    single_doc_test_t *driver_test = (single_doc_test_t *) test;
+   mongoac_future_t *fut;
 
    if (driver_test->base.collection) {
-      mongoac_collection_drop (
-         driver_test->base.collection, NULL, NULL, driver_test->base.error);
-      ac_check_error ("drop collection", driver_test->base.error);
+      fut = mongoac_collection_drop_async (
+         driver_test->base.collection, NULL, NULL);
+      ac_await_future (fut);
+      mongoac_future_get_void (fut, driver_test->base.error);
+      ac_check_error ("drop_async collection", driver_test->base.error);
+      mongoac_future_destroy (fut);
+
       mongoac_collection_destroy (driver_test->base.collection);
       driver_test->base.collection = NULL;
    }
 
-   mongoac_database_create_collection (driver_test->base.db,
-                                       NULL,
-                                       ac_sv ("corpus"),
-                                       NULL,
-                                       driver_test->base.error);
-   ac_check_error ("create_collection", driver_test->base.error);
+   fut = mongoac_database_create_collection_async (
+      driver_test->base.db, NULL, ac_sv ("corpus"), NULL);
+   ac_await_future (fut);
+   mongoac_future_get_void (fut, driver_test->base.error);
+   ac_check_error ("create_collection_async", driver_test->base.error);
+   mongoac_future_destroy (fut);
 
    driver_test->base.collection = mongoac_database_get_collection (
       driver_test->base.db, ac_sv ("corpus"), NULL);
@@ -310,14 +341,13 @@ _single_doc_task (perf_test_t *test, int num_docs)
    int i;
 
    for (i = 0; i < num_docs; i++) {
-      mongoac_insert_one_result_t *res = mongoac_collection_insert_one (
-         driver_test->base.collection,
-         NULL,
-         doc_view,
-         NULL,
-         driver_test->base.error);
-      ac_check_error ("insert_one", driver_test->base.error);
-      mongoac_insert_one_result_destroy (res);
+      mongoac_future_t *fut = mongoac_collection_insert_one_async (
+         driver_test->base.collection, NULL, doc_view, NULL);
+      ac_await_future (fut);
+      (void) mongoac_future_get_insert_one_result (fut,
+                                                   driver_test->base.error);
+      ac_check_error ("insert_one_async", driver_test->base.error);
+      mongoac_future_destroy (fut);
    }
 }
 
@@ -403,7 +433,7 @@ find_many_setup (perf_test_t *test)
    mongoac_bson_view_t *views;
    mongoac_bson_view_t doc_view;
    mongoac_bson_view_array_t arr;
-   mongoac_insert_many_result_t *res;
+   mongoac_future_t *fut;
    int i;
 
    single_doc_setup (test);
@@ -416,13 +446,13 @@ find_many_setup (perf_test_t *test)
 
    arr.ptr = views;
    arr.len = (uintptr_t) NUM_DOCS;
-   res = mongoac_collection_insert_many (driver_test->base.collection,
-                                         NULL,
-                                         arr,
-                                         NULL,
-                                         driver_test->base.error);
-   ac_check_error ("find_many_setup insert_many", driver_test->base.error);
-   mongoac_insert_many_result_destroy (res);
+   fut = mongoac_collection_insert_many_async (
+      driver_test->base.collection, NULL, arr, NULL);
+   ac_await_future (fut);
+   (void) mongoac_future_get_insert_many_result (fut, driver_test->base.error);
+   ac_check_error ("find_many_setup insert_many_async",
+                   driver_test->base.error);
+   mongoac_future_destroy (fut);
    bson_free (views);
 }
 
@@ -431,24 +461,31 @@ find_many_task (perf_test_t *test)
 {
    single_doc_test_t *driver_test = (single_doc_test_t *) test;
    bson_t query = BSON_INITIALIZER;
+   mongoac_future_t *fut;
+   const mongoac_cursor_t *borrowed;
    mongoac_cursor_t *cursor;
    int count = 0;
 
-   cursor = mongoac_collection_find (driver_test->base.collection,
-                                     NULL,
-                                     ac_bv (&query),
-                                     NULL,
-                                     driver_test->base.error);
-   ac_check_error ("find_many find", driver_test->base.error);
+   fut = mongoac_collection_find_async (
+      driver_test->base.collection, NULL, ac_bv (&query), NULL);
+   ac_await_future (fut);
+   borrowed = mongoac_future_get_cursor (fut, driver_test->base.error);
+   ac_check_error ("find_many find_async", driver_test->base.error);
+   cursor = mongoac_cursor_clone (borrowed);
+   mongoac_future_destroy (fut);
 
    for (;;) {
-      mongoac_bson_t doc =
-         mongoac_cursor_next (cursor, driver_test->base.error);
-      ac_check_error ("find_many cursor_next", driver_test->base.error);
+      mongoac_bson_view_t doc;
+
+      fut = mongoac_cursor_next_async (cursor);
+      ac_await_future (fut);
+      doc = mongoac_future_get_optional_bson (fut, driver_test->base.error);
+      ac_check_error ("find_many cursor_next_async", driver_test->base.error);
       if (!doc.ptr) {
+         mongoac_future_destroy (fut);
          break;
       }
-      mongoac_bson_destroy (doc);
+      mongoac_future_destroy (fut);
       count++;
    }
 
@@ -514,16 +551,16 @@ bulk_insert_task (perf_test_t *test)
    bulk_insert_test_t *driver_test = (bulk_insert_test_t *) test;
    mongoac_bson_view_array_t arr = {driver_test->views,
                                     (uintptr_t) driver_test->num_docs};
-   mongoac_insert_many_result_t *res;
+   mongoac_future_t *fut;
 
    /* Ordered insertMany (default in libmongoac / Rust driver). */
-   res = mongoac_collection_insert_many (driver_test->base.base.collection,
-                                         NULL,
-                                         arr,
-                                         NULL,
-                                         driver_test->base.base.error);
-   ac_check_error ("insert_many", driver_test->base.base.error);
-   mongoac_insert_many_result_destroy (res);
+   fut = mongoac_collection_insert_many_async (
+      driver_test->base.base.collection, NULL, arr, NULL);
+   ac_await_future (fut);
+   (void) mongoac_future_get_insert_many_result (fut,
+                                                 driver_test->base.base.error);
+   ac_check_error ("insert_many_async", driver_test->base.base.error);
+   mongoac_future_destroy (fut);
 }
 
 static void
@@ -592,8 +629,8 @@ bulk_insert_large_new (void)
 /*
  * TODO: Client BulkWrite benchmarks (Collection BulkWrite is intentionally
  * unsupported by libmongoac):
- *   - TestSmallDocClientBulkWriteInsert       (2,750,000 bytes)
- *   - TestLargeDocClientBulkWriteInsert       (27,310,890 bytes)
+ *   - TestSmallDocClientBulkWriteInsert          (2,750,000 bytes)
+ *   - TestLargeDocClientBulkWriteInsert          (27,310,890 bytes)
  *   - TestSmallDocClientBulkWriteMixedOperations (5,500,000 bytes)
  * Pending implementation of mongoac_client_bulk_write in libmongoac.
  */

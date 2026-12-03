@@ -18,15 +18,9 @@
 
 #include <dirent.h>
 #include <limits.h>
-#include <pthread.h>
 
 #define NUM_IMPORT_WORKERS 16
-#define MAX_IMPORT_IN_FLIGHT 24
-
-#define NUM_EXPORT_WRITERS 16
-#define MAX_EXPORT_CURSORS 16
-#define MAX_EXPORT_WRITE_QUEUE 24
-#define EXPORT_FILE_INIT_BUF_CAP (6 * 1024 * 1024)
+#define NUM_EXPORT_WORKERS 16
 
 /*
  *  -------- LDJSON MULTI-FILE IMPORT BENCHMARK -------------------------------
@@ -35,7 +29,7 @@
 typedef struct {
    perf_test_t base;
    mongoac_client_t *client;
-   mongoac_runtime_t *runtime;
+   ac_runtime_driver_t driver;
    mongoac_database_t *db;
    mongoac_collection_t *collection;
    mongoac_error_t *error;
@@ -48,20 +42,14 @@ typedef struct {
 
 typedef struct {
    import_test_t *test;
-   pthread_mutex_t mu;
-   pthread_cond_t can_produce;
-   pthread_cond_t can_consume;
-   int next_file;
-   int in_flight;
-   mongoac_future_t **queue;
-   int queue_len;
-   int queue_cap;
-} import_coord_t;
+   atomic_int next_file;
+} import_shared_t;
 
 static void
 import_setup (perf_test_t *test)
 {
    import_test_t *import_test = (import_test_t *) test;
+   mongoac_future_t *fut;
    char *data_dir;
    DIR *dirp;
    struct dirent *dp;
@@ -73,15 +61,18 @@ import_setup (perf_test_t *test)
    import_test->client = mongoac_client_new_with_uri_str (
       ac_sv (MONGOAC_PERF_URI), import_test->error);
    ac_check_error ("import client_new", import_test->error);
+   ac_runtime_driver_start (&import_test->driver, import_test->client);
 
-   import_test->runtime = mongoac_client_get_runtime (import_test->client);
    import_test->db = mongoac_client_get_database (
       import_test->client, ac_sv ("perftest"), NULL);
    import_test->collection = mongoac_database_get_collection (
       import_test->db, ac_sv ("corpus"), NULL);
 
-   mongoac_database_drop (import_test->db, NULL, NULL, import_test->error);
-   ac_check_error ("import database_drop", import_test->error);
+   fut = mongoac_database_drop_async (import_test->db, NULL, NULL);
+   ac_await_future (fut);
+   mongoac_future_get_void (fut, import_test->error);
+   ac_check_error ("import database_drop_async", import_test->error);
+   mongoac_future_destroy (fut);
 
    data_dir = bson_strdup_printf ("%s/%s", g_test_dir, test->data_path);
    dirp = opendir (data_dir);
@@ -121,16 +112,22 @@ static void
 import_before (perf_test_t *test)
 {
    import_test_t *import_test = (import_test_t *) test;
+   mongoac_future_t *fut;
 
    perf_test_before (test);
 
-   mongoac_collection_drop (
-      import_test->collection, NULL, NULL, import_test->error);
-   ac_check_error ("import drop collection", import_test->error);
+   fut = mongoac_collection_drop_async (import_test->collection, NULL, NULL);
+   ac_await_future (fut);
+   mongoac_future_get_void (fut, import_test->error);
+   ac_check_error ("import drop_async collection", import_test->error);
+   mongoac_future_destroy (fut);
 
-   mongoac_database_create_collection (
-      import_test->db, NULL, ac_sv ("corpus"), NULL, import_test->error);
-   ac_check_error ("import create collection", import_test->error);
+   fut = mongoac_database_create_collection_async (
+      import_test->db, NULL, ac_sv ("corpus"), NULL);
+   ac_await_future (fut);
+   mongoac_future_get_void (fut, import_test->error);
+   ac_check_error ("import create_collection_async", import_test->error);
+   mongoac_future_destroy (fut);
 
    if (import_test->add_file_id) {
       bson_t *create_indexes = BCON_NEW ("createIndexes",
@@ -147,10 +144,12 @@ import_before (perf_test_t *test)
                                          BCON_UTF8 ("file_1"),
                                          "}",
                                          "]");
-      mongoac_bson_t reply = mongoac_database_run_command (
-         import_test->db, NULL, ac_bv (create_indexes), NULL, import_test->error);
+      fut = mongoac_database_run_command_async (
+         import_test->db, NULL, ac_bv (create_indexes), NULL);
+      ac_await_future (fut);
+      (void) mongoac_future_get_bson (fut, import_test->error);
       ac_check_error ("import createIndexes", import_test->error);
-      mongoac_bson_destroy (reply);
+      mongoac_future_destroy (fut);
       bson_destroy (create_indexes);
    }
 }
@@ -158,27 +157,28 @@ import_before (perf_test_t *test)
 static void *
 _import_worker (void *p)
 {
-   import_coord_t *coord = (import_coord_t *) p;
-   import_test_t *test = coord->test;
+   import_shared_t *shared = (import_shared_t *) p;
+   import_test_t *test = shared->test;
    bool add_file_id = test->add_file_id;
+   mongoac_error_t *err = mongoac_error_new ();
    size_t docs_cap = 5000;
    bson_t *docs = bson_malloc (docs_cap * sizeof (bson_t));
    mongoac_bson_view_t *views =
       bson_malloc (docs_cap * sizeof (mongoac_bson_view_t));
+   /* Keep 1 insert_many_async in flight per worker while parsing the next file
+    * from disk, overlapping file I/O + JSON parsing with network + server I/O
+    * driven by the dedicated make_progress_for() thread. */
+   mongoac_future_t *in_flight = NULL;
 
    for (;;) {
-      int file_idx;
+      int file_idx =
+         atomic_fetch_add_explicit (&shared->next_file, 1, memory_order_relaxed);
       bson_json_reader_t *reader;
       bson_error_t berr;
       size_t n_docs = 0;
       size_t j;
       int r;
       mongoac_bson_view_array_t arr;
-      mongoac_future_t *fut;
-
-      pthread_mutex_lock (&coord->mu);
-      file_idx = coord->next_file++;
-      pthread_mutex_unlock (&coord->mu);
 
       if (file_idx >= test->cnt) {
          break;
@@ -197,7 +197,8 @@ _import_worker (void *p)
          if (n_docs == docs_cap) {
             docs_cap *= 2;
             docs = bson_realloc (docs, docs_cap * sizeof (bson_t));
-            views = bson_realloc (views, docs_cap * sizeof (mongoac_bson_view_t));
+            views =
+               bson_realloc (views, docs_cap * sizeof (mongoac_bson_view_t));
          }
          bson_init (&docs[n_docs]);
          r = bson_json_reader_read (reader, &docs[n_docs], &berr);
@@ -218,32 +219,34 @@ _import_worker (void *p)
 
       bson_json_reader_destroy (reader);
 
-      /* Bound total in-flight batches to limit peak memory usage. */
-      pthread_mutex_lock (&coord->mu);
-      while (coord->in_flight >= MAX_IMPORT_IN_FLIGHT) {
-         pthread_cond_wait (&coord->can_produce, &coord->mu);
+      if (in_flight) {
+         ac_await_future (in_flight);
+         (void) mongoac_future_get_insert_many_result (in_flight, err);
+         ac_check_error ("import insert_many_async", err);
+         mongoac_future_destroy (in_flight);
+         in_flight = NULL;
       }
-      coord->in_flight++;
-      pthread_mutex_unlock (&coord->mu);
 
       arr.ptr = views;
       arr.len = (uintptr_t) n_docs;
-      /* Spawns onto the single client's Tokio runtime and copies raw BSON. */
-      fut = mongoac_collection_insert_many_async (
+      in_flight = mongoac_collection_insert_many_async (
          test->collection, NULL, arr, NULL);
 
       for (j = 0; j < n_docs; j++) {
          bson_destroy (&docs[j]);
       }
+   }
 
-      pthread_mutex_lock (&coord->mu);
-      coord->queue[coord->queue_len++] = fut;
-      pthread_cond_signal (&coord->can_consume);
-      pthread_mutex_unlock (&coord->mu);
+   if (in_flight) {
+      ac_await_future (in_flight);
+      (void) mongoac_future_get_insert_many_result (in_flight, err);
+      ac_check_error ("import insert_many_async", err);
+      mongoac_future_destroy (in_flight);
    }
 
    bson_free (views);
    bson_free (docs);
+   mongoac_error_destroy (err);
    return NULL;
 }
 
@@ -251,75 +254,18 @@ static void
 import_task (perf_test_t *test)
 {
    import_test_t *import_test = (import_test_t *) test;
-   import_coord_t coord;
+   import_shared_t shared;
    pthread_t workers[NUM_IMPORT_WORKERS];
    int n_workers = BSON_MIN (NUM_IMPORT_WORKERS, import_test->cnt);
-   mongoac_future_t *active[MAX_IMPORT_IN_FLIGHT];
-   int n_active = 0;
-   int completed = 0;
    int i;
 
-   memset (&coord, 0, sizeof (coord));
-   coord.test = import_test;
-   coord.queue_cap = import_test->cnt;
-   coord.queue = bson_malloc (coord.queue_cap * sizeof (mongoac_future_t *));
-   pthread_mutex_init (&coord.mu, NULL);
-   pthread_cond_init (&coord.can_produce, NULL);
-   pthread_cond_init (&coord.can_consume, NULL);
+   shared.test = import_test;
+   atomic_init (&shared.next_file, 0);
 
    for (i = 0; i < n_workers; i++) {
-      if (pthread_create (&workers[i], NULL, _import_worker, &coord) != 0) {
+      if (pthread_create (&workers[i], NULL, _import_worker, &shared) != 0) {
          perror ("pthread_create");
          abort ();
-      }
-   }
-
-   while (completed < import_test->cnt) {
-      int harvested = 0;
-
-      pthread_mutex_lock (&coord.mu);
-      while (n_active == 0 && coord.queue_len == 0) {
-         pthread_cond_wait (&coord.can_consume, &coord.mu);
-      }
-      while (coord.queue_len > 0 && n_active < MAX_IMPORT_IN_FLIGHT) {
-         active[n_active++] = coord.queue[--coord.queue_len];
-      }
-      pthread_mutex_unlock (&coord.mu);
-
-      mongoac_runtime_block_on_any_with_timeout (
-         import_test->runtime, active, (uintptr_t) n_active, 2, import_test->error);
-      if (mongoac_error_category (import_test->error) !=
-          MONGOAC_ERROR_CATEGORY_NONE) {
-         if (mongoac_error_category (import_test->error) ==
-                MONGOAC_ERROR_CATEGORY_MONGOAC &&
-             mongoac_error_code (import_test->error) ==
-                MONGOAC_ERROR_CODE_TIMEOUT) {
-            mongoac_error_clear (import_test->error);
-         } else {
-            ac_check_error ("import block_on_any", import_test->error);
-         }
-      }
-
-      i = 0;
-      while (i < n_active) {
-         if (mongoac_future_is_ready (active[i])) {
-            (void) mongoac_future_get_insert_many_result (active[i],
-                                                          import_test->error);
-            ac_check_error ("import insert_many_async", import_test->error);
-            mongoac_future_destroy (active[i]);
-            active[i] = active[--n_active];
-            harvested++;
-            completed++;
-         } else {
-            i++;
-         }
-      }
-
-      if (harvested > 0) {
-         pthread_mutex_lock (&coord.mu);
-         coord.in_flight -= harvested;
-         pthread_cond_broadcast (&coord.can_produce);
-         pthread_mutex_unlock (&coord.mu);
       }
    }
 
@@ -329,11 +275,6 @@ import_task (perf_test_t *test)
          abort ();
       }
    }
-
-   pthread_cond_destroy (&coord.can_consume);
-   pthread_cond_destroy (&coord.can_produce);
-   pthread_mutex_destroy (&coord.mu);
-   bson_free (coord.queue);
 }
 
 static void
@@ -343,8 +284,13 @@ import_teardown (perf_test_t *test)
    int i;
 
    if (!import_test->keep_db_on_teardown) {
-      mongoac_database_drop (import_test->db, NULL, NULL, import_test->error);
-      ac_check_error ("import teardown database_drop", import_test->error);
+      mongoac_future_t *fut =
+         mongoac_database_drop_async (import_test->db, NULL, NULL);
+      ac_await_future (fut);
+      mongoac_future_get_void (fut, import_test->error);
+      ac_check_error ("import teardown database_drop_async",
+                      import_test->error);
+      mongoac_future_destroy (fut);
    }
 
    for (i = 0; i < import_test->cnt; i++) {
@@ -356,9 +302,9 @@ import_teardown (perf_test_t *test)
 
    mongoac_collection_destroy (import_test->collection);
    mongoac_database_destroy (import_test->db);
+   ac_runtime_driver_stop (&import_test->driver);
    mongoac_client_shutdown (import_test->client);
    mongoac_client_destroy (import_test->client);
-   mongoac_runtime_destroy (import_test->runtime);
    mongoac_error_destroy (import_test->error);
 
    perf_test_teardown (test);
@@ -386,48 +332,19 @@ import_perf_new (void)
  */
 
 typedef struct {
-   int file_idx;
-   uint8_t *data;
-   size_t len;
-   size_t doc_count;
-} export_file_buf_t;
-
-typedef struct {
-   pthread_mutex_t mu;
-   pthread_cond_t not_empty;
-   pthread_cond_t not_full;
-   export_file_buf_t items[MAX_EXPORT_WRITE_QUEUE];
-   int head;
-   int tail;
-   int count;
-   bool done;
-   const char *out_dir;
-} export_write_queue_t;
-
-typedef enum {
-   SLOT_FINDING = 0,
-   SLOT_NEXT = 1,
-} export_slot_state_t;
-
-typedef struct {
-   export_slot_state_t state;
-   int file_idx;
-   mongoac_cursor_t *cursor;
-   uint8_t *buf;
-   size_t len;
-   size_t cap;
-   size_t doc_count;
-} export_cursor_slot_t;
-
-typedef struct {
    perf_test_t base;
    mongoac_client_t *client;
-   mongoac_runtime_t *runtime;
+   ac_runtime_driver_t driver;
    mongoac_database_t *db;
    mongoac_collection_t *collection;
    mongoac_error_t *error;
    int cnt;
 } export_test_t;
+
+typedef struct {
+   export_test_t *test;
+   atomic_int next_file;
+} export_shared_t;
 
 static int
 _setup_load_docs (void)
@@ -455,8 +372,8 @@ export_setup (perf_test_t *test)
    export_test->client = mongoac_client_new_with_uri_str (
       ac_sv (MONGOAC_PERF_URI), export_test->error);
    ac_check_error ("export client_new", export_test->error);
+   ac_runtime_driver_start (&export_test->driver, export_test->client);
 
-   export_test->runtime = mongoac_client_get_runtime (export_test->client);
    export_test->db = mongoac_client_get_database (
       export_test->client, ac_sv ("perftest"), NULL);
    export_test->collection = mongoac_database_get_collection (
@@ -470,54 +387,44 @@ export_before (perf_test_t *test)
    perf_test_before (test);
 }
 
-static void
-write_queue_push (export_write_queue_t *q, export_file_buf_t item)
-{
-   pthread_mutex_lock (&q->mu);
-   while (q->count == MAX_EXPORT_WRITE_QUEUE) {
-      pthread_cond_wait (&q->not_full, &q->mu);
-   }
-   q->items[q->tail] = item;
-   q->tail = (q->tail + 1) % MAX_EXPORT_WRITE_QUEUE;
-   q->count++;
-   pthread_cond_signal (&q->not_empty);
-   pthread_mutex_unlock (&q->mu);
-}
-
-static bool
-write_queue_pop (export_write_queue_t *q, export_file_buf_t *out)
-{
-   pthread_mutex_lock (&q->mu);
-   while (q->count == 0 && !q->done) {
-      pthread_cond_wait (&q->not_empty, &q->mu);
-   }
-   if (q->count == 0 && q->done) {
-      pthread_mutex_unlock (&q->mu);
-      return false;
-   }
-   *out = q->items[q->head];
-   q->head = (q->head + 1) % MAX_EXPORT_WRITE_QUEUE;
-   q->count--;
-   pthread_cond_signal (&q->not_full);
-   pthread_mutex_unlock (&q->mu);
-   return true;
-}
-
 static void *
-_export_writer_thread (void *p)
+_export_worker (void *p)
 {
-   export_write_queue_t *q = (export_write_queue_t *) p;
-   export_file_buf_t item;
+   export_shared_t *shared = (export_shared_t *) p;
+   export_test_t *test = shared->test;
+   mongoac_error_t *err = mongoac_error_new ();
    char *io_buf = bson_malloc (65536);
 
-   while (write_queue_pop (q, &item)) {
+   for (;;) {
+      int file_idx =
+         atomic_fetch_add_explicit (&shared->next_file, 1, memory_order_relaxed);
+      char filename[64];
       char path[PATH_MAX];
+      bson_t query = BSON_INITIALIZER;
+      mongoac_future_t *fut;
+      const mongoac_cursor_t *borrowed;
+      mongoac_cursor_t *cursor;
       FILE *fp;
-      size_t off = 0;
-      size_t written_docs = 0;
+      size_t doc_count = 0;
+
+      if (file_idx >= test->cnt) {
+         break;
+      }
+
+      bson_snprintf (filename, sizeof (filename), "ldjson%03d.txt", file_idx);
+      BSON_APPEND_UTF8 (&query, "file", filename);
+
+      fut = mongoac_collection_find_async (
+         test->collection, NULL, ac_bv (&query), NULL);
+      bson_destroy (&query);
+      ac_await_future (fut);
+      borrowed = mongoac_future_get_cursor (fut, err);
+      ac_check_error ("export find_async", err);
+      cursor = mongoac_cursor_clone (borrowed);
+      mongoac_future_destroy (fut);
 
       bson_snprintf (
-         path, PATH_MAX, "%s/ldjson%03d.txt", q->out_dir, item.file_idx);
+         path, PATH_MAX, "%s/%s", test->base.data_path, filename);
       fp = fopen (path, "w");
       if (!fp) {
          perror ("fopen");
@@ -525,33 +432,36 @@ _export_writer_thread (void *p)
       }
       setvbuf (fp, io_buf, _IOFBF, 65536);
 
-      while (off < item.len) {
-         uint32_t doc_len;
+      for (;;) {
+         mongoac_bson_view_t raw;
          bson_t doc;
          char *json;
          size_t sz;
 
-         assert (off + 4 <= item.len);
-         memcpy (&doc_len, item.data + off, 4);
-         doc_len = BSON_UINT32_FROM_LE (doc_len);
-         assert (doc_len >= 5 && off + doc_len <= item.len);
+         fut = mongoac_cursor_next_async (cursor);
+         ac_await_future (fut);
+         raw = mongoac_future_get_optional_bson (fut, err);
+         ac_check_error ("export cursor_next_async", err);
 
-         BSON_ASSERT (bson_init_static (&doc, item.data + off, doc_len));
+         if (!raw.ptr) {
+            mongoac_future_destroy (fut);
+            break;
+         }
+
+         BSON_ASSERT (bson_init_static (&doc, raw.ptr, raw.len));
          json = bson_as_legacy_extended_json (&doc, &sz);
+         mongoac_future_destroy (fut);
+
          if (fwrite (json, 1, sz, fp) < sz || fputc ('\n', fp) == EOF) {
             perror ("fwrite");
             abort ();
          }
          bson_free (json);
-         off += doc_len;
-         written_docs++;
+         doc_count++;
       }
 
-      if (written_docs != item.doc_count) {
-         fprintf (stderr,
-                  "ERROR: expected %zu docs, wrote %zu\n",
-                  item.doc_count,
-                  written_docs);
+      if (doc_count == 0) {
+         fprintf (stderr, "ERROR: exported 0 docs for %s\n", filename);
          abort ();
       }
 
@@ -559,167 +469,58 @@ _export_writer_thread (void *p)
          perror ("fclose");
          abort ();
       }
-      bson_free (item.data);
+      mongoac_cursor_destroy (cursor);
    }
 
    bson_free (io_buf);
+   mongoac_error_destroy (err);
    return NULL;
-}
-
-static mongoac_future_t *
-_start_export_find (export_test_t *test, export_cursor_slot_t *slot, int file_idx)
-{
-   char filename[64];
-   bson_t query = BSON_INITIALIZER;
-   mongoac_future_t *fut;
-
-   bson_snprintf (filename, sizeof (filename), "ldjson%03d.txt", file_idx);
-   BSON_APPEND_UTF8 (&query, "file", filename);
-
-   slot->state = SLOT_FINDING;
-   slot->file_idx = file_idx;
-   slot->cursor = NULL;
-   slot->cap = EXPORT_FILE_INIT_BUF_CAP;
-   slot->buf = bson_malloc (slot->cap);
-   slot->len = 0;
-   slot->doc_count = 0;
-
-   fut = mongoac_collection_find_async (
-      test->collection, NULL, ac_bv (&query), NULL);
-   bson_destroy (&query);
-   return fut;
 }
 
 static void
 export_task (perf_test_t *test)
 {
    export_test_t *export_test = (export_test_t *) test;
-   export_write_queue_t wq;
-   pthread_t writers[NUM_EXPORT_WRITERS];
-   export_cursor_slot_t slots[MAX_EXPORT_CURSORS];
-   mongoac_future_t *futures[MAX_EXPORT_CURSORS];
-   int n_active = 0;
-   int next_file = 0;
+   export_shared_t shared;
+   pthread_t workers[NUM_EXPORT_WORKERS];
+   int n_workers = BSON_MIN (NUM_EXPORT_WORKERS, export_test->cnt);
    int i;
 
-   memset (&wq, 0, sizeof (wq));
-   wq.out_dir = test->data_path;
-   pthread_mutex_init (&wq.mu, NULL);
-   pthread_cond_init (&wq.not_empty, NULL);
-   pthread_cond_init (&wq.not_full, NULL);
+   shared.test = export_test;
+   atomic_init (&shared.next_file, 0);
 
-   for (i = 0; i < NUM_EXPORT_WRITERS; i++) {
-      if (pthread_create (&writers[i], NULL, _export_writer_thread, &wq) != 0) {
+   for (i = 0; i < n_workers; i++) {
+      if (pthread_create (&workers[i], NULL, _export_worker, &shared) != 0) {
          perror ("pthread_create");
          abort ();
       }
    }
 
-   while (n_active < MAX_EXPORT_CURSORS && next_file < export_test->cnt) {
-      futures[n_active] =
-         _start_export_find (export_test, &slots[n_active], next_file++);
-      n_active++;
-   }
-
-   while (n_active > 0) {
-      (void) mongoac_runtime_block_on_any (
-         export_test->runtime, futures, (uintptr_t) n_active, export_test->error);
-      ac_check_error ("export block_on_any", export_test->error);
-
-      i = 0;
-      while (i < n_active) {
-         if (!mongoac_future_is_ready (futures[i])) {
-            i++;
-            continue;
-         }
-
-         if (slots[i].state == SLOT_FINDING) {
-            const mongoac_cursor_t *borrowed =
-               mongoac_future_get_cursor (futures[i], export_test->error);
-            ac_check_error ("export find_async", export_test->error);
-            slots[i].cursor = mongoac_cursor_clone (borrowed);
-            mongoac_future_destroy (futures[i]);
-            slots[i].state = SLOT_NEXT;
-            futures[i] = mongoac_cursor_next_async (slots[i].cursor);
-            i++;
-         } else {
-            mongoac_bson_view_t doc =
-               mongoac_future_get_optional_bson (futures[i], export_test->error);
-            ac_check_error ("export cursor_next_async", export_test->error);
-
-            if (doc.ptr != NULL) {
-               if (slots[i].len + doc.len > slots[i].cap) {
-                  while (slots[i].len + doc.len > slots[i].cap) {
-                     slots[i].cap *= 2;
-                  }
-                  slots[i].buf = bson_realloc (slots[i].buf, slots[i].cap);
-               }
-               memcpy (slots[i].buf + slots[i].len, doc.ptr, doc.len);
-               slots[i].len += doc.len;
-               slots[i].doc_count++;
-
-               mongoac_future_destroy (futures[i]);
-               futures[i] = mongoac_cursor_next_async (slots[i].cursor);
-               i++;
-            } else {
-               export_file_buf_t completed_file;
-
-               assert (slots[i].doc_count > 0);
-               mongoac_future_destroy (futures[i]);
-               mongoac_cursor_destroy (slots[i].cursor);
-
-               completed_file.file_idx = slots[i].file_idx;
-               completed_file.data = slots[i].buf;
-               completed_file.len = slots[i].len;
-               completed_file.doc_count = slots[i].doc_count;
-               write_queue_push (&wq, completed_file);
-
-               if (next_file < export_test->cnt) {
-                  futures[i] =
-                     _start_export_find (export_test, &slots[i], next_file++);
-                  i++;
-               } else {
-                  n_active--;
-                  if (i < n_active) {
-                     futures[i] = futures[n_active];
-                     slots[i] = slots[n_active];
-                  }
-               }
-            }
-         }
-      }
-   }
-
-   pthread_mutex_lock (&wq.mu);
-   wq.done = true;
-   pthread_cond_broadcast (&wq.not_empty);
-   pthread_mutex_unlock (&wq.mu);
-
-   for (i = 0; i < NUM_EXPORT_WRITERS; i++) {
-      if (pthread_join (writers[i], NULL) != 0) {
+   for (i = 0; i < n_workers; i++) {
+      if (pthread_join (workers[i], NULL) != 0) {
          perror ("pthread_join");
          abort ();
       }
    }
-
-   pthread_cond_destroy (&wq.not_full);
-   pthread_cond_destroy (&wq.not_empty);
-   pthread_mutex_destroy (&wq.mu);
 }
 
 static void
 export_teardown (perf_test_t *test)
 {
    export_test_t *export_test = (export_test_t *) test;
+   mongoac_future_t *fut;
 
-   mongoac_database_drop (export_test->db, NULL, NULL, export_test->error);
-   ac_check_error ("export teardown database_drop", export_test->error);
+   fut = mongoac_database_drop_async (export_test->db, NULL, NULL);
+   ac_await_future (fut);
+   mongoac_future_get_void (fut, export_test->error);
+   ac_check_error ("export teardown database_drop_async", export_test->error);
+   mongoac_future_destroy (fut);
 
    mongoac_collection_destroy (export_test->collection);
    mongoac_database_destroy (export_test->db);
+   ac_runtime_driver_stop (&export_test->driver);
    mongoac_client_shutdown (export_test->client);
    mongoac_client_destroy (export_test->client);
-   mongoac_runtime_destroy (export_test->runtime);
    mongoac_error_destroy (export_test->error);
 
    perf_test_teardown (test);

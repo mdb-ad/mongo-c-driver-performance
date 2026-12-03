@@ -33,6 +33,52 @@ char *g_test_dir;
 static int g_num_tests;
 static char **g_test_names;
 
+static void *
+_runtime_driver_thread (void *arg)
+{
+   ac_runtime_driver_t *driver = (ac_runtime_driver_t *) arg;
+
+   while (!atomic_load_explicit (&driver->stop, memory_order_acquire)) {
+      mongoac_runtime_make_progress_for (driver->runtime,
+                                         MONGOAC_PROGRESS_SLICE_MS);
+   }
+
+   return NULL;
+}
+
+void
+ac_runtime_driver_start (ac_runtime_driver_t *driver,
+                         const mongoac_client_t *client)
+{
+   driver->runtime = mongoac_client_get_runtime (client);
+   atomic_init (&driver->stop, false);
+   driver->running = true;
+
+   if (pthread_create (&driver->thread, NULL, _runtime_driver_thread, driver) !=
+       0) {
+      perror ("pthread_create (runtime driver)");
+      abort ();
+   }
+}
+
+void
+ac_runtime_driver_stop (ac_runtime_driver_t *driver)
+{
+   if (!driver->running) {
+      return;
+   }
+
+   atomic_store_explicit (&driver->stop, true, memory_order_release);
+   if (pthread_join (driver->thread, NULL) != 0) {
+      perror ("pthread_join (runtime driver)");
+      abort ();
+   }
+
+   mongoac_runtime_destroy (driver->runtime);
+   driver->runtime = NULL;
+   driver->running = false;
+}
+
 void
 ac_check_error (const char *context, const mongoac_error_t *err)
 {

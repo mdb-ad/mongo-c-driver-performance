@@ -55,6 +55,7 @@ if (mongoac_FOUND)
     )
 
     add_executable(mongo-ac-performance ${AC_SOURCE_FILES})
+    target_compile_features(mongo-ac-performance PRIVATE c_std_11)
     target_include_directories(mongo-ac-performance PRIVATE ${CMAKE_SOURCE_DIR}/src/ac)
     target_link_libraries(
         mongo-ac-performance

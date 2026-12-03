@@ -15,16 +15,14 @@
  */
 
 /* Async C driver counterpart of parallel-client-performance.c:
- *  - Parallel/Pool/Threads:N uses a single mongoac_client_t (backed by its
- *    connection pool) driving N concurrent in-flight ping streams on its
- *    async runtime.
+ *  - Parallel/Pool/Threads:N uses a single mongoac_client_t (with a dedicated
+ *    make_progress_for() driver thread) keeping N concurrent ping futures in
+ *    flight and harvesting them via mongoac_future_poll().
  *  - Parallel/Single/Threads:N uses N OS threads each with an independent
- *    mongoac_client_t.
+ *    mongoac_client_t and dedicated make_progress_for() driver thread.
  */
 
 #include "mongo-ac-performance.h"
-
-#include <pthread.h>
 
 static const int PING_COMMAND_SIZE = 15;
 static const int OPERATION_COUNT = 10000;
@@ -37,7 +35,7 @@ static const int DEFAULT_MAX_POOL_SIZE = 100;
 typedef struct {
    perf_test_t base;
    mongoac_client_t *client;
-   mongoac_runtime_t *runtime;
+   ac_runtime_driver_t driver;
    mongoac_database_t *db;
    mongoac_error_t *error;
    bson_t ping_cmd;
@@ -49,6 +47,7 @@ parallel_pool_perf_setup (perf_test_t *test)
 {
    parallel_pool_perf_test_t *t = (parallel_pool_perf_test_t *) test;
    mongoac_database_t *perftest_db;
+   mongoac_future_t *drop_fut;
    mongoac_future_t **warmup;
    mongoac_bson_view_t cmd_view;
    int i;
@@ -57,14 +56,17 @@ parallel_pool_perf_setup (perf_test_t *test)
    t->client =
       mongoac_client_new_with_uri_str (ac_sv (MONGOAC_PERF_URI), t->error);
    ac_check_error ("parallel_pool client_new", t->error);
+   ac_runtime_driver_start (&t->driver, t->client);
 
-   t->runtime = mongoac_client_get_runtime (t->client);
    t->db = mongoac_client_get_database (t->client, ac_sv ("db"), NULL);
 
    perftest_db =
       mongoac_client_get_database (t->client, ac_sv ("perftest"), NULL);
-   mongoac_database_drop (perftest_db, NULL, NULL, t->error);
-   ac_check_error ("parallel_pool database_drop", t->error);
+   drop_fut = mongoac_database_drop_async (perftest_db, NULL, NULL);
+   ac_await_future (drop_fut);
+   mongoac_future_get_void (drop_fut, t->error);
+   ac_check_error ("parallel_pool database_drop_async", t->error);
+   mongoac_future_destroy (drop_fut);
    mongoac_database_destroy (perftest_db);
 
    bson_init (&t->ping_cmd);
@@ -74,12 +76,11 @@ parallel_pool_perf_setup (perf_test_t *test)
    /* Warm up connection pool with concurrent pings. */
    warmup = bson_malloc (DEFAULT_MAX_POOL_SIZE * sizeof (mongoac_future_t *));
    for (i = 0; i < DEFAULT_MAX_POOL_SIZE; i++) {
-      warmup[i] = mongoac_database_run_command_async (t->db, NULL, cmd_view, NULL);
+      warmup[i] =
+         mongoac_database_run_command_async (t->db, NULL, cmd_view, NULL);
    }
-   mongoac_runtime_block_on_all (
-      t->runtime, warmup, (uintptr_t) DEFAULT_MAX_POOL_SIZE, t->error);
-   ac_check_error ("parallel_pool warmup", t->error);
    for (i = 0; i < DEFAULT_MAX_POOL_SIZE; i++) {
+      ac_await_future (warmup[i]);
       (void) mongoac_future_get_bson (warmup[i], t->error);
       ac_check_error ("parallel_pool warmup reply", t->error);
       mongoac_future_destroy (warmup[i]);
@@ -101,18 +102,18 @@ parallel_pool_perf_task (perf_test_t *test)
    remaining = bson_malloc (n_active * sizeof (int));
 
    for (i = 0; i < n_active; i++) {
-      active[i] = mongoac_database_run_command_async (t->db, NULL, cmd_view, NULL);
+      active[i] =
+         mongoac_database_run_command_async (t->db, NULL, cmd_view, NULL);
       remaining[i] = OPERATION_COUNT - 1;
    }
 
    while (n_active > 0) {
-      (void) mongoac_runtime_block_on_any (
-         t->runtime, active, (uintptr_t) n_active, t->error);
-      ac_check_error ("parallel_pool block_on_any", t->error);
+      bool made_progress = false;
 
       i = 0;
       while (i < n_active) {
-         if (mongoac_future_is_ready (active[i])) {
+         if (mongoac_future_poll (active[i])) {
+            made_progress = true;
             (void) mongoac_future_get_bson (active[i], t->error);
             ac_check_error ("parallel_pool ping reply", t->error);
             mongoac_future_destroy (active[i]);
@@ -133,6 +134,10 @@ parallel_pool_perf_task (perf_test_t *test)
             i++;
          }
       }
+
+      if (!made_progress && n_active > 0) {
+         sched_yield ();
+      }
    }
 
    bson_free (remaining);
@@ -146,9 +151,9 @@ parallel_pool_perf_teardown (perf_test_t *test)
 
    bson_destroy (&t->ping_cmd);
    mongoac_database_destroy (t->db);
+   ac_runtime_driver_stop (&t->driver);
    mongoac_client_shutdown (t->client);
    mongoac_client_destroy (t->client);
-   mongoac_runtime_destroy (t->runtime);
    mongoac_error_destroy (t->error);
 }
 
@@ -183,6 +188,7 @@ typedef struct {
 typedef struct {
    perf_test_t base;
    mongoac_client_t **clients;
+   ac_runtime_driver_t *drivers;
    mongoac_database_t **dbs;
    int n_threads;
    parallel_single_thread_context_t *contexts;
@@ -194,12 +200,14 @@ parallel_single_perf_setup (perf_test_t *test)
    parallel_single_perf_test_t *t = (parallel_single_perf_test_t *) test;
    mongoac_error_t *err = mongoac_error_new ();
    mongoac_database_t *perftest_db;
+   mongoac_future_t *fut;
    bson_t ping_cmd = BSON_INITIALIZER;
    int i;
 
    BSON_APPEND_INT32 (&ping_cmd, "ping", 1);
 
    t->clients = bson_malloc0 (t->n_threads * sizeof (mongoac_client_t *));
+   t->drivers = bson_malloc0 (t->n_threads * sizeof (ac_runtime_driver_t));
    t->dbs = bson_malloc0 (t->n_threads * sizeof (mongoac_database_t *));
    t->contexts =
       bson_malloc0 (t->n_threads * sizeof (parallel_single_thread_context_t));
@@ -208,21 +216,28 @@ parallel_single_perf_setup (perf_test_t *test)
       t->clients[i] =
          mongoac_client_new_with_uri_str (ac_sv (MONGOAC_PERF_URI), err);
       ac_check_error ("parallel_single client_new", err);
-      t->dbs[i] = mongoac_client_get_database (t->clients[i], ac_sv ("db"), NULL);
+      ac_runtime_driver_start (&t->drivers[i], t->clients[i]);
+      t->dbs[i] =
+         mongoac_client_get_database (t->clients[i], ac_sv ("db"), NULL);
    }
 
    perftest_db =
       mongoac_client_get_database (t->clients[0], ac_sv ("perftest"), NULL);
-   mongoac_database_drop (perftest_db, NULL, NULL, err);
-   ac_check_error ("parallel_single database_drop", err);
+   fut = mongoac_database_drop_async (perftest_db, NULL, NULL);
+   ac_await_future (fut);
+   mongoac_future_get_void (fut, err);
+   ac_check_error ("parallel_single database_drop_async", err);
+   mongoac_future_destroy (fut);
    mongoac_database_destroy (perftest_db);
 
    /* Warm up each client connection. */
    for (i = 0; i < t->n_threads; i++) {
-      mongoac_bson_t reply = mongoac_database_run_command (
-         t->dbs[i], NULL, ac_bv (&ping_cmd), NULL, err);
+      fut = mongoac_database_run_command_async (
+         t->dbs[i], NULL, ac_bv (&ping_cmd), NULL);
+      ac_await_future (fut);
+      (void) mongoac_future_get_bson (fut, err);
       ac_check_error ("parallel_single warmup ping", err);
-      mongoac_bson_destroy (reply);
+      mongoac_future_destroy (fut);
    }
 
    bson_destroy (&ping_cmd);
@@ -255,10 +270,12 @@ _parallel_single_perf_thread (void *p)
    cmd_view = ac_bv (&cmd);
 
    for (i = 0; i < ctx->n_operations_to_run; i++) {
-      mongoac_bson_t reply =
-         mongoac_database_run_command (ctx->db, NULL, cmd_view, NULL, err);
-      ac_check_error ("parallel_single ping", err);
-      mongoac_bson_destroy (reply);
+      mongoac_future_t *fut =
+         mongoac_database_run_command_async (ctx->db, NULL, cmd_view, NULL);
+      ac_await_future (fut);
+      (void) mongoac_future_get_bson (fut, err);
+      ac_check_error ("parallel_single ping_async", err);
+      mongoac_future_destroy (fut);
    }
 
    bson_destroy (&cmd);
@@ -298,11 +315,13 @@ parallel_single_perf_teardown (perf_test_t *test)
 
    for (i = 0; i < t->n_threads; i++) {
       mongoac_database_destroy (t->dbs[i]);
+      ac_runtime_driver_stop (&t->drivers[i]);
       mongoac_client_shutdown (t->clients[i]);
       mongoac_client_destroy (t->clients[i]);
    }
    bson_free (t->contexts);
    bson_free (t->dbs);
+   bson_free (t->drivers);
    bson_free (t->clients);
 }
 

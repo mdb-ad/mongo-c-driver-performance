@@ -31,6 +31,9 @@
 #include <mongoac/string.h>
 
 #include <assert.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,9 +42,21 @@
 /* Benchmarking spec requires write concern w:1 for all operations. */
 #define MONGOAC_PERF_URI "mongodb://localhost:27017/?w=1"
 
+/* Slice duration (ms) for mongoac_runtime_make_progress_for() on the progress
+ * worker thread. Tokio's current_thread reactor wakes immediately on spawn()
+ * and socket I/O; this only bounds shutdown latency when stopping the driver. */
+#define MONGOAC_PROGRESS_SLICE_MS 10
+
 extern const int NUM_ITERATIONS;
 extern const int NUM_DOCS;
 extern char *g_test_dir;
+
+typedef struct {
+   mongoac_runtime_t *runtime;
+   pthread_t thread;
+   atomic_bool stop;
+   bool running;
+} ac_runtime_driver_t;
 
 typedef struct _perf_test_t perf_test_t;
 
@@ -72,6 +87,23 @@ ac_bv (const bson_t *doc)
    return v;
 }
 
+static inline void
+ac_await_future (mongoac_future_t *fut)
+{
+   int spin;
+
+   for (spin = 0; !mongoac_future_poll (fut); spin++) {
+      if (spin >= 16) {
+         sched_yield ();
+      }
+   }
+}
+
+void
+ac_runtime_driver_start (ac_runtime_driver_t *driver,
+                         const mongoac_client_t *client);
+void
+ac_runtime_driver_stop (ac_runtime_driver_t *driver);
 void
 ac_check_error (const char *context, const mongoac_error_t *err);
 void
